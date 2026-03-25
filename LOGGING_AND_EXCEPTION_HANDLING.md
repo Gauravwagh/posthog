@@ -1,768 +1,237 @@
-# Logging & Exception Handling Guide for Django Projects
+# Logging & Exception Handling Patterns for Django/DRF
 
-> Extracted from the PostHog codebase. Use this as Claude Code instructions to implement
-> the same patterns in your Django project.
-
----
-
-## Overview
-
-This guide covers a production-grade logging and exception handling setup for Django using:
-
-- **structlog** — structured, context-rich logging with JSON output for production
-- **django-structlog** — auto-injects request metadata (request_id, user_id) into every log
-- **drf-exceptions-hog** — consistent JSON error responses for DRF APIs
-- **Sentry or PostHog** — external error tracking for unhandled exceptions
-- **Celery integration** — structured logs in async tasks with auto-retry patterns
+> Feed this document to Claude Code as project instructions (CLAUDE.md or system prompt)
+> to enforce these patterns in your codebase.
 
 ---
 
-## 1. Dependencies
+## 1. Logging Patterns
 
-```
-# pyproject.toml or requirements.txt
-structlog>=23.1.0
-django-structlog>=6.0
-drf-exceptions-hog>=0.4.0
-sentry-sdk[django]  # or posthoganalytics for PostHog error tracking
-```
+### 1.1 Logger initialization
 
----
-
-## 2. Logging Configuration
-
-Create a `settings/logs.py` file (or add to your main settings) with this configuration:
+Every module gets one logger at the top. Use the structured logger, not stdlib.
 
 ```python
-# settings/logs.py
-import os
-import logging
-import threading
-
 import structlog
 
-DEBUG = os.getenv("DEBUG", "false").lower() == "true"
-TEST = os.getenv("TEST", "false").lower() == "true"
-
-# --- Configuration knobs via env vars ---
-LOGGING_FORMATTER_NAME = os.getenv("LOGGING_FORMATTER_NAME", "default")
-# "default" = colored console output (dev), "json" = single-line JSON (production)
-
-DEFAULT_LOG_LEVEL = os.getenv("DJANGO_LOG_LEVEL", "ERROR" if TEST else "INFO")
-# Tests use ERROR to keep output clean; production uses INFO
-
-
-# --- Custom filter: suppress noisy libraries ---
-class FilterStatsd(logging.Filter):
-    """Suppress noisy statsd client logs."""
-    def filter(self, record):
-        return not record.name.startswith("statsd.client")
-
-
-# --- Custom processor: add process/thread IDs ---
-def add_pid_and_tid(
-    logger: logging.Logger,
-    method_name: str,
-    event_dict: structlog.types.EventDict,
-) -> structlog.types.EventDict:
-    """Add process ID and thread ID to every log entry for debugging concurrency issues."""
-    event_dict["pid"] = os.getpid()
-    event_dict["tid"] = threading.get_ident()
-    return event_dict
-
-
-# --- Shared processor chain for both structlog and stdlib loggers ---
-foreign_pre_chain: list[structlog.types.Processor] = [
-    structlog.contextvars.merge_contextvars,     # inject bound context (request_id, team_id, etc.)
-    structlog.processors.TimeStamper(fmt="iso"),  # ISO 8601 timestamps
-    structlog.stdlib.add_logger_name,             # logger name in output
-    structlog.stdlib.add_log_level,               # log level in output
-    add_pid_and_tid,                              # custom: pid + tid
-    structlog.stdlib.PositionalArgumentsFormatter(),
-    structlog.processors.StackInfoRenderer(),
-    structlog.processors.format_exc_info,         # format exceptions nicely
-    structlog.processors.UnicodeDecoder(),
-]
-
-
-# --- Configure structlog ---
-structlog.configure(
-    processors=[
-        structlog.stdlib.filter_by_level,         # respect log levels
-        *foreign_pre_chain,
-        structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
-    ],
-    context_class=structlog.threadlocal.wrap_dict(dict),
-    logger_factory=structlog.stdlib.LoggerFactory(),
-    wrapper_class=structlog.stdlib.BoundLogger,
-    cache_logger_on_first_use=True,
-)
-
-
-# --- Django LOGGING dict ---
-LOGGING = {
-    "version": 1,
-    "disable_existing_loggers": True,
-    "formatters": {
-        # Pretty colored output for local development
-        "default": {
-            "()": structlog.stdlib.ProcessorFormatter,
-            "processor": structlog.dev.ConsoleRenderer(colors=DEBUG),
-            "foreign_pre_chain": foreign_pre_chain,
-        },
-        # Single-line JSON for production log aggregation (ELK, Datadog, etc.)
-        "json": {
-            "()": structlog.stdlib.ProcessorFormatter,
-            "processor": structlog.processors.JSONRenderer(),
-            "foreign_pre_chain": foreign_pre_chain,
-        },
-    },
-    "filters": {
-        "filter_statsd": {
-            "()": "yourproject.settings.logs.FilterStatsd",  # adjust import path
-        },
-    },
-    "handlers": {
-        "console": {
-            "class": "logging.StreamHandler",
-            "formatter": LOGGING_FORMATTER_NAME,  # switch via env var
-            "filters": ["filter_statsd"],
-        },
-        "null": {
-            "class": "logging.NullHandler",
-        },
-    },
-    "root": {
-        "handlers": ["console"],
-        "level": DEFAULT_LOG_LEVEL,
-    },
-    "loggers": {
-        # Django core
-        "django": {
-            "handlers": ["console"],
-            "level": DEFAULT_LOG_LEVEL,
-        },
-        "django.server": {
-            "handlers": ["null"],  # suppress noisy dev server logs
-        },
-        "django.utils.autoreload": {
-            "handlers": ["null"],  # suppress autoreload logs
-        },
-
-        # Noisy third-party libraries
-        "kafka.conn": {"level": "WARN"},
-        "boto3": {"level": "WARN"},
-        "botocore": {"level": "WARN"},
-
-        # App-specific loggers — set to INFO to see task progress even when
-        # root is at WARNING/ERROR
-        "yourproject.tasks.email": {
-            "level": "INFO",
-            "handlers": ["console"],
-            "propagate": False,
-        },
-        "yourproject.tasks.exports": {
-            "level": "INFO",
-            "handlers": ["console"],
-            "propagate": False,
-        },
-        # Add more as needed...
-    },
-}
+logger = structlog.get_logger(__name__)
 ```
 
-### Key design decisions
+Never use `logging.getLogger()` directly — structlog wraps it and adds context propagation.
 
-| Decision | Rationale |
+### 1.2 Log messages are event names, not sentences
+
+```python
+# GOOD — filterable, indexable, grep-able
+logger.info("order_created", order_id=order.id, user_id=user.id)
+logger.warning("payment_retry_scheduled", order_id=order.id, attempt=3)
+logger.error("stripe_webhook_signature_invalid", endpoint="/webhooks/stripe")
+
+# BAD — not searchable, context buried in string
+logger.info(f"An order was created by user {user.id}")
+logger.warning(f"Retrying payment for order {order.id}, attempt 3")
+```
+
+### 1.3 Context goes in kwargs, never in the message
+
+```python
+# GOOD — structured, queryable in log aggregation
+logger.info("email_sent", recipient=email, template="welcome", latency_ms=42)
+
+# BAD — unstructured, can't filter/aggregate
+logger.info(f"Sent {template} email to {email} in 42ms")
+```
+
+### 1.4 Use `.exception()` inside except blocks
+
+`.exception()` is identical to `.error()` but automatically attaches the stack trace.
+
+```python
+try:
+    process_payment(order)
+except PaymentGatewayError as e:
+    # .exception() captures the traceback automatically
+    logger.exception("payment_processing_failed", order_id=order.id, gateway="stripe")
+    raise
+```
+
+### 1.5 Log levels
+
+| Level | Use for |
 |---|---|
-| `disable_existing_loggers: True` | Prevents duplicate logs from third-party libraries that configure their own loggers |
-| Dual formatters (`default` + `json`) | Switch between human-readable dev output and machine-parseable production output via a single env var |
-| `NullHandler` for Django server/autoreload | These produce noisy, low-value logs in development |
-| `propagate: False` on task loggers | Prevents duplicate log entries when both root and specific loggers handle the same message |
-| `filter_by_level` as first processor | Short-circuits processing of messages below the threshold before any expensive formatting |
+| `DEBUG` | Verbose diagnostic info. Disabled in production. |
+| `INFO` | Normal lifecycle events: task started, task completed, cache warmed. |
+| `WARNING` | Recoverable issues: retry scheduled, fallback used, deprecated code path hit. |
+| `ERROR` | Failed operation affecting a single request or task. |
+| `CRITICAL` | System-wide failure: database unreachable, worker can't start. |
 
----
+### 1.6 Request context via middleware
 
-## 3. Django Settings Integration
-
-In your main `settings.py` or `settings/base.py`:
+Use `structlog.contextvars.bind_contextvars()` in middleware to auto-attach context to every log within a request. Place it after authentication so user info is available.
 
 ```python
-# settings/base.py
-
-INSTALLED_APPS = [
-    # ...
-    "django_structlog",  # adds request middleware and Celery integration
-    # ...
-]
-
-MIDDLEWARE = [
-    # ... (security, sessions, auth middleware first)
-    "django_structlog.middlewares.RequestMiddleware",  # auto-injects request_id, user_id
-    "yourproject.middleware.per_request_logging_context_middleware",  # custom context
-    "yourproject.middleware.user_logging_context_middleware",  # team/org context
-    # ...
-]
-
-# DRF configuration
-REST_FRAMEWORK = {
-    # ... other settings ...
-    "EXCEPTION_HANDLER": "exceptions_hog.exception_handler",
-}
-
-# django-structlog Celery integration
-DJANGO_STRUCTLOG_CELERY_ENABLED = True
-```
-
----
-
-## 4. Custom Logging Middleware
-
-Add request context that enriches every log entry during a request:
-
-```python
-# middleware.py
-import structlog
-from django.conf import settings
-from django.http import HttpRequest, HttpResponse
-from typing import Callable
-
-
-def per_request_logging_context_middleware(
-    get_response: Callable[[HttpRequest], HttpResponse],
-) -> Callable[[HttpRequest], HttpResponse]:
-    """
-    Adds per-request context to all log entries.
-    Placed after django-structlog's RequestMiddleware which provides request_id.
-    """
-    def middleware(request: HttpRequest) -> HttpResponse:
-        structlog.contextvars.bind_contextvars(
-            host=request.headers.get("host", ""),
-            x_forwarded_for=request.headers.get("x-forwarded-for", ""),
-            # Add any deployment-specific context:
-            container_hostname=getattr(settings, "CONTAINER_HOSTNAME", ""),
-        )
-        return get_response(request)
-
-    return middleware
-
-
-def user_logging_context_middleware(
-    get_response: Callable[[HttpRequest], HttpResponse],
-) -> Callable[[HttpRequest], HttpResponse]:
-    """
-    Adds user/team context to logs. Must be placed AFTER authentication middleware.
-    """
-    def middleware(request: HttpRequest) -> HttpResponse:
+def user_logging_context_middleware(get_response):
+    def middleware(request):
         if request.user.is_authenticated:
             structlog.contextvars.bind_contextvars(
-                team_id=getattr(request.user, "current_team_id", None),
-                # Add org_id, role, or other user context as needed
+                user_id=request.user.id,
+                org_id=getattr(request.user, "org_id", None),
             )
         return get_response(request)
-
     return middleware
 ```
 
----
+Every log call in that request now automatically includes `user_id` and `org_id` without passing them explicitly.
 
-## 5. How to Use Loggers in Code
+### 1.7 Task context in Celery
 
-### The standard pattern — use everywhere
-
-```python
-import structlog
-
-logger = structlog.get_logger(__name__)
-```
-
-### Logging with structured context
+Bind task metadata into structlog context at the start of each task so all logs within the task carry it.
 
 ```python
-# Simple informational log
-logger.info("worker_metrics_initialized", cohort_backlog=backlog)
-
-# Warning with context
-logger.warning("failed_to_initialize_worker_metrics", error=str(e))
-
-# Error with structured fields
-logger.error(
-    "admin_oauth2_no_user_email",
-    user_id=request.user.id,
-    username=request.user.username,
-)
-
-# Exception logging (includes stack trace automatically)
-logger.exception(
-    "admin_oauth2_callback_error",
-    error=str(e),
-    user=request.user.email,
-)
+@receiver(signals.bind_extra_task_metadata)
+def bind_task_context(sender, signal, task=None, logger=None):
+    if task:
+        structlog.contextvars.bind_contextvars(task_name=task.name)
 ```
 
-### Rules for logging
+### 1.8 Suppressing noisy loggers
 
-1. **Always use `structlog.get_logger(__name__)`** — not `logging.getLogger()`.
-   structlog wraps stdlib logging and adds structured context.
-2. **Use event names, not sentences** — `"order_created"` not `"An order was created"`.
-   Event names are filterable and indexable.
-3. **Pass context as keyword arguments** — `logger.info("event", order_id=123, user_id=456)`,
-   not `logger.info(f"event order_id={123}")`.
-4. **Use `.exception()` for caught exceptions** — it auto-captures the stack trace.
-5. **Never log sensitive data** — no passwords, tokens, full credit card numbers, PII.
+Silence verbose third-party libraries by either raising their level or routing to `NullHandler`:
+
+```python
+# In LOGGING config
+"loggers": {
+    "boto3": {"level": "WARN"},
+    "botocore": {"level": "WARN"},
+    "kafka.conn": {"level": "WARN"},
+    "django.server": {"handlers": ["null"]},       # dev server noise
+    "django.utils.autoreload": {"handlers": ["null"]},  # autoreload noise
+}
+```
+
+### 1.9 Per-module log level overrides
+
+For tasks/modules where you need visibility even when root is at WARNING/ERROR:
+
+```python
+"yourapp.tasks.email": {
+    "level": "INFO",
+    "handlers": ["console"],
+    "propagate": False,  # prevents duplicates with root logger
+},
+```
 
 ---
 
-## 6. Exception Handling
+## 2. Exception Handling Patterns
 
-### 6.1 Custom exception classes
+### 2.1 Exception hierarchy — two tiers
 
-Define all API exceptions in a single file for consistency:
+**Tier 1: API exceptions (user-facing).** Extend `APIException`. These are intentional errors returned to the client. They are **not** reported to error tracking.
 
 ```python
-# exceptions.py
-from typing import Any, Optional, TypedDict
-
-from django.http import HttpRequest, JsonResponse
-from rest_framework import status
 from rest_framework.exceptions import APIException
-
-import structlog
-
-logger = structlog.get_logger(__name__)
-
-
-# --- Custom API exceptions ---
-
-class RequestParsingError(Exception):
-    """Non-API exception for request parsing failures."""
-    pass
-
+from rest_framework import status
 
 class QuotaLimitExceeded(APIException):
-    """User has exceeded their billing quota."""
     status_code = status.HTTP_402_PAYMENT_REQUIRED
     default_code = "quota_limit_exceeded"
-    default_detail = "Your organization has reached its billing limit for this resource."
-
-
-class PaidFeatureException(APIException):
-    """Feature requires a paid plan."""
-    status_code = status.HTTP_402_PAYMENT_REQUIRED
-    default_code = "payment_required"
-
-    def __init__(self, feature: Optional[str] = None) -> None:
-        feature_name = feature.capitalize().replace("_", " ") if feature else "This feature"
-        super().__init__(detail=f"{feature_name} requires a paid plan.")
-
+    default_detail = "Your organization has reached its billing limit."
 
 class Conflict(APIException):
-    """Resource conflict (e.g., concurrent modification)."""
     status_code = status.HTTP_409_CONFLICT
     default_code = "conflict"
 
-
 class ServiceUnavailable(APIException):
-    """Downstream service is temporarily overloaded."""
     status_code = 503
     default_detail = "Service is temporarily busy. Please try again later."
+```
 
+**Tier 2: Everything else (unexpected).** These bubble up as 500s and **are** reported to error tracking.
 
-class QueryTimeOut(APIException):
-    """Database query exceeded time limit."""
-    status_code = 504
-    default_detail = "Query timed out. Try reducing the scope of your request."
+The reporting callback checks the tier:
 
-
-# --- Exception context type ---
-
-class ExceptionContext(TypedDict):
-    request: HttpRequest
-
-
-# --- Exception reporting callback (used by drf-exceptions-hog) ---
-
-def exception_reporting(exception: Exception, context: ExceptionContext) -> Optional[str]:
-    """
-    Determines which exceptions to report to error tracking.
-    Used by drf-exceptions-hog as the EXCEPTION_REPORTING callback.
-
-    Key design: APIExceptions are intentional user-facing errors and are NOT reported.
-    Only unexpected exceptions (500s) are sent to error tracking.
-    """
+```python
+def exception_reporting(exception, context):
+    """Only report non-API exceptions to error tracking."""
     if not isinstance(exception, APIException):
         logger.exception(exception, path=context["request"].path)
         return capture_exception(exception)
     return None
+```
 
+### 2.2 Consistent error response format
 
-# --- Consistent error response for non-DRF endpoints ---
+All API errors — whether from DRF, custom exceptions, or raw Django views — return the same JSON shape:
 
+```json
+{
+    "type": "validation_error",
+    "code": "invalid",
+    "detail": "Human-readable error message",
+    "attr": "field_name_or_null"
+}
+```
+
+For non-DRF views, use a helper to match this format:
+
+```python
 def generate_exception_response(
     endpoint: str,
-    detail: Any,
+    detail: str,
     code: str = "invalid",
     type: str = "validation_error",
-    attr: Optional[str] = None,
-    status_code: int = status.HTTP_400_BAD_REQUEST,
+    attr: str | None = None,
+    status_code: int = 400,
 ) -> JsonResponse:
-    """
-    Generates a JSON error response matching drf-exceptions-hog format.
-    Use this for endpoints NOT handled by DRF (e.g., raw Django views).
-    """
     return JsonResponse(
         {"type": type, "code": code, "detail": detail, "attr": attr},
         status=status_code,
     )
 ```
 
-### 6.2 Error response format
+### 2.3 View-level patterns
 
-All API errors follow a consistent JSON structure:
-
-```json
-{
-  "type": "validation_error",
-  "code": "invalid",
-  "detail": "Human-readable error message",
-  "attr": "field_name_or_null"
-}
-```
-
-The `type` field categories:
-- `"validation_error"` — 400, bad input
-- `"authentication_error"` — 401/403, auth issues
-- `"throttled_error"` — 429, rate limited
-- `"server_error"` — 500, unhandled exception
-- Custom types as needed
-
-### 6.3 DRF settings for exception handling
+**Catch `IntegrityError` and translate to validation error:**
 
 ```python
-# settings.py
-REST_FRAMEWORK = {
-    "EXCEPTION_HANDLER": "exceptions_hog.exception_handler",
-}
-
-# drf-exceptions-hog configuration
-EXCEPTIONS_HOG = {
-    "EXCEPTION_REPORTING": "yourproject.exceptions.exception_reporting",
-}
-```
-
-This setup means:
-1. **DRF `APIException` subclasses** → rendered as structured JSON automatically
-2. **Unhandled exceptions** → rendered as `{"type": "server_error", ...}` and reported
-   to your error tracking service via the `exception_reporting` callback
-3. **Non-DRF views** → use `generate_exception_response()` to match the same format
-
----
-
-## 7. Error Capture / Tracking
-
-Create a centralized exception capture utility:
-
-```python
-# exceptions_capture.py
-import structlog
-
-logger = structlog.get_logger(__name__)
-
-
-def capture_exception(
-    error: Exception | None = None,
-    additional_properties: dict | None = None,
-) -> str | None:
-    """
-    Capture an exception to your error tracking service (Sentry, PostHog, etc.).
-    Returns an event ID if captured, None otherwise.
-
-    Usage:
-        try:
-            risky_operation()
-        except Exception as e:
-            capture_exception(e, {"endpoint": "/api/orders"})
-    """
-    # --- Option A: Sentry ---
-    import sentry_sdk
-    return sentry_sdk.capture_exception(error)
-
-    # --- Option B: PostHog error tracking ---
-    # from posthoganalytics import capture_exception as posthog_capture_exception
-    # properties = additional_properties or {}
-    # properties.update(_celery_properties())  # add task context if in a worker
-    # return posthog_capture_exception(error, properties=properties)
-
-
-def _celery_properties() -> dict:
-    """Add Celery task context to error reports for easier debugging."""
-    try:
-        from celery import current_task
-        task = current_task
-        if task and task.request and task.request.id is not None:
-            return {
-                "celery_task_name": task.name,
-                "celery_task_retries": task.request.retries,
-            }
-    except Exception:
-        pass
-    return {}
-```
-
----
-
-## 8. Celery Integration
-
-### 8.1 Celery app setup
-
-```python
-# celery.py
-import os
-from celery import Celery
-from celery.signals import setup_logging, worker_process_init
-from django.dispatch import receiver
-from django_structlog.celery.steps import DjangoStructLogInitStep
-import django_structlog.celery.signals as signals
-
-import structlog
-
-logger = structlog.get_logger(__name__)
-
-os.environ.setdefault("DJANGO_SETTINGS_MODULE", "yourproject.settings")
-
-app = Celery("yourproject")
-app.config_from_object("django.conf:settings", namespace="CELERY")
-app.autodiscover_tasks()
-
-# Register structlog step for Celery workers
-app.steps["worker"].add(DjangoStructLogInitStep)
-
-
-@setup_logging.connect
-def receiver_setup_logging(loglevel, logfile, format, colorize, **kwargs) -> None:
-    """Override Celery's logging setup to use our structlog configuration."""
-    from logging import config as logging_config
-    from yourproject.settings import logs
-    logging_config.dictConfig(logs.LOGGING)
-
-
-@receiver(signals.bind_extra_task_metadata)
-def receiver_bind_extra_request_metadata(sender, signal, task=None, logger=None):
-    """Add task name to structlog context for every Celery task."""
-    if task:
-        structlog.contextvars.bind_contextvars(task_name=task.name)
-
-
-@worker_process_init.connect
-def on_worker_start(**kwargs) -> None:
-    """Initialize services when a worker process starts."""
-    # Initialize Sentry, analytics, metrics, etc.
-    pass
-```
-
-### 8.2 Task retry patterns
-
-```python
-# tasks.py
-from celery import shared_task
-
-
-@shared_task(
-    ignore_result=True,
-    acks_late=True,
-    autoretry_for=(
-        ConnectionError,        # network issues
-        TimeoutError,           # query timeouts
-        # Add your transient exception classes here
-    ),
-    retry_backoff=1,            # exponential backoff multiplier (1, 2, 4, 8, ...)
-    retry_backoff_max=10,       # cap backoff at 10 seconds
-    max_retries=10,             # give up after 10 attempts
-    expires=60 * 10,            # task expires after 10 minutes (prevents queue buildup)
-    reject_on_worker_lost=True, # re-queue if worker dies mid-task
-    track_started=True,         # track when task begins execution
-)
-def process_data_task(data_id: int) -> None:
-    logger = structlog.get_logger(__name__)
-    logger.info("process_data_started", data_id=data_id)
-
-    try:
-        # ... do work ...
-        pass
-    except Exception as e:
-        logger.exception("process_data_failed", data_id=data_id)
-        capture_exception(e, {"data_id": data_id})
-        raise  # let Celery's autoretry handle it
-```
-
----
-
-## 9. Error Classification Pattern
-
-For services that interact with external systems (databases, APIs), classify errors
-to drive retry behavior and observability:
-
-```python
-# error_classification.py
-from enum import StrEnum
-from dataclasses import dataclass
-from typing import Optional
-
-
-class ErrorCategory(StrEnum):
-    SUCCESS = "success"
-    CANCELLED = "cancelled"
-    RATE_LIMITED = "rate_limited"
-    USER_ERROR = "user_error"
-    ERROR = "error"
-    TRANSIENT = "transient"
-
-
-@dataclass
-class ErrorMeta:
-    name: str
-    user_safe: bool | str = False
-    category: ErrorCategory | None = None
-
-    def get_category(self) -> ErrorCategory:
-        if self.category is not None:
-            return self.category
-        if self.user_safe:
-            return ErrorCategory.USER_ERROR
-        return ErrorCategory.ERROR
-
-
-def classify_error(e: Exception) -> ErrorCategory:
-    """
-    Classify exceptions into categories for observability and retry decisions.
-
-    - RATE_LIMITED / TRANSIENT → safe to retry with backoff
-    - USER_ERROR → return error to user, do not retry
-    - ERROR → log + alert, may or may not retry
-    """
-    if isinstance(e, ConnectionError):
-        return ErrorCategory.TRANSIENT
-    if isinstance(e, TimeoutError):
-        return ErrorCategory.TRANSIENT
-    # Add your domain-specific classification here
-    return ErrorCategory.ERROR
-
-
-def is_non_retryable_error(error: Exception) -> bool:
-    """
-    Walk the exception __cause__ chain to check for non-retryable errors.
-    Useful for wrapped exceptions from ORMs or HTTP clients.
-    """
-    current: BaseException | None = error
-    while current is not None:
-        category = classify_error(current) if isinstance(current, Exception) else ErrorCategory.ERROR
-        if category == ErrorCategory.USER_ERROR:
-            return True
-        current = current.__cause__
-    return False
-```
-
----
-
-## 10. Transient vs Fatal Error Pattern
-
-For background jobs and LLM/API integrations, separate transient (retryable) errors
-from fatal (non-retryable) ones:
-
-```python
-# task_exceptions.py
-
-
-class ProcessTaskError(Exception):
-    """Base error for background task processing."""
-    pass
-
-
-class ProcessTaskFatalError(ProcessTaskError):
-    """Non-retryable error: permissions, missing config, validation failures."""
-    pass
-
-
-class ProcessTaskTransientError(ProcessTaskError):
-    """Retryable error: rate limits, timeouts, network issues."""
-    pass
-
-
-# For LLM / external API integrations:
-class ToolError(Exception):
-    """Base error for external tool/API calls."""
-
-    @property
-    def retry_strategy(self) -> str:
-        return "never"  # override in subclasses
-
-
-class ToolFatalError(ToolError):
-    """Do not retry — permissions, config, or validation issue."""
-
-    @property
-    def retry_strategy(self) -> str:
-        return "never"
-
-
-class ToolTransientError(ToolError):
-    """Retry once without changes — network blip, rate limit."""
-
-    @property
-    def retry_strategy(self) -> str:
-        return "once"
-
-
-class ToolRetryableError(ToolError):
-    """Retry with adjusted inputs — payload too large, invalid params."""
-
-    @property
-    def retry_strategy(self) -> str:
-        return "adjusted"
-```
-
----
-
-## 11. View / Serializer Exception Patterns
-
-### In DRF views
-
-```python
-# views.py
-from rest_framework import serializers
-from django.db import IntegrityError
-
-import structlog
-from yourproject.exceptions import capture_exception
-
-logger = structlog.get_logger(__name__)
-
-
 class OrderViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         try:
-            instance = serializer.save()
+            serializer.save()
         except IntegrityError:
             raise serializers.ValidationError(
                 {"name": "An order with this name already exists."}
             )
-
-    def perform_update(self, serializer):
-        try:
-            serializer.save()
-        except Exception as e:
-            logger.exception("order_update_failed", order_id=self.kwargs["pk"])
-            capture_exception(e)
-            raise
 ```
 
-### In serializers
+**Catch, log, capture, re-raise for unexpected errors:**
 
 ```python
-# serializers.py
-from rest_framework import serializers
+def perform_update(self, serializer):
+    try:
+        serializer.save()
+    except Exception as e:
+        logger.exception("order_update_failed", order_id=self.kwargs["pk"])
+        capture_exception(e)
+        raise
+```
 
+**Catch `DoesNotExist` and translate to DRF exception:**
 
+```python
+try:
+    flag = FeatureFlag.objects.get(pk=flag_id, team_id=team_id)
+except FeatureFlag.DoesNotExist:
+    raise serializers.ValidationError("Feature flag does not exist.")
+```
+
+### 2.4 Serializer validation patterns
+
+- Single-field validation raises `ValidationError` with a string.
+- Cross-field validation raises `ValidationError` with a dict keyed by field name.
+
+```python
 class OrderSerializer(serializers.ModelSerializer):
     def validate_quantity(self, value):
         if value <= 0:
@@ -770,7 +239,6 @@ class OrderSerializer(serializers.ModelSerializer):
         return value
 
     def validate(self, attrs):
-        # Cross-field validation
         if attrs.get("start_date") and attrs.get("end_date"):
             if attrs["start_date"] > attrs["end_date"]:
                 raise serializers.ValidationError(
@@ -779,57 +247,138 @@ class OrderSerializer(serializers.ModelSerializer):
         return attrs
 ```
 
+### 2.5 Centralized exception capture
+
+One function for sending exceptions to your tracking service. Enriches with Celery task context when running inside a worker.
+
+```python
+def capture_exception(error=None, additional_properties=None):
+    """Send unexpected exceptions to error tracking (Sentry, etc.)."""
+    properties = additional_properties or {}
+    # Enrich with Celery context if running in a task
+    try:
+        from celery import current_task
+        if current_task and current_task.request.id:
+            properties["celery_task_name"] = current_task.name
+            properties["celery_task_retries"] = current_task.request.retries
+    except Exception:
+        pass
+
+    sentry_sdk.capture_exception(error)  # or your tracking SDK
+    logger.exception(error)
+```
+
 ---
 
-## 12. Quick Reference
+## 3. Background Task Error Patterns
 
-### Log levels guide
+### 3.1 Transient vs fatal exception hierarchy
 
-| Level | When to use |
-|---|---|
-| `DEBUG` | Verbose diagnostic info (disabled in production) |
-| `INFO` | Normal operations: task started, task completed, metrics initialized |
-| `WARNING` | Recoverable issues: retry needed, deprecated usage, fallback activated |
-| `ERROR` | Failed operations that affect a single request/task |
-| `CRITICAL` | System-wide failures: database down, can't start worker |
-| `.exception()` | Same as ERROR but auto-includes stack trace. Use inside `except` blocks. |
+Separate retryable errors from permanent failures so retry logic can `isinstance()` check:
 
-### Exception hierarchy guide
+```python
+class ProcessTaskError(Exception):
+    """Base for all task errors."""
+    pass
 
-```
-Exception
-├── APIException (DRF) — user-facing, NOT reported to error tracking
-│   ├── ValidationError (400)
-│   ├── AuthenticationFailed (401)
-│   ├── PermissionDenied (403)
-│   ├── NotFound (404)
-│   ├── QuotaLimitExceeded (402)  — custom
-│   ├── Conflict (409)            — custom
-│   ├── ServiceUnavailable (503)  — custom
-│   └── QueryTimeOut (504)        — custom
-│
-├── ProcessTaskError — background job errors
-│   ├── ProcessTaskFatalError    — do not retry
-│   └── ProcessTaskTransientError — retry with backoff
-│
-└── (other unhandled)            — reported to error tracking, returns 500
+class ProcessTaskFatalError(ProcessTaskError):
+    """Do NOT retry: permissions, missing config, invalid input."""
+    pass
+
+class ProcessTaskTransientError(ProcessTaskError):
+    """Safe to retry: rate limit, timeout, network blip."""
+    pass
 ```
 
-### Environment variables
+### 3.2 Celery auto-retry with backoff
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `LOGGING_FORMATTER_NAME` | `"default"` | `"default"` for console, `"json"` for production |
-| `DJANGO_LOG_LEVEL` | `"INFO"` (prod) / `"ERROR"` (test) | Root log level |
-| `SENTRY_DSN` | — | Sentry error tracking DSN |
-| `DEBUG` | `"false"` | Enables colored console output |
+Declare retryable exception types on the task decorator — Celery handles retry + backoff automatically:
 
-### Checklist for new code
+```python
+@shared_task(
+    autoretry_for=(
+        ConnectionError,
+        TimeoutError,
+        ProcessTaskTransientError,
+    ),
+    retry_backoff=1,            # exponential: 1s, 2s, 4s, 8s...
+    retry_backoff_max=10,       # capped at 10s
+    max_retries=10,
+    expires=60 * 10,            # discard if queued > 10min
+    reject_on_worker_lost=True, # re-queue if worker crashes
+    acks_late=True,             # ack after completion, not receipt
+)
+def process_data_task(data_id: int) -> None:
+    ...
+```
 
-- [ ] Use `logger = structlog.get_logger(__name__)` at module level
-- [ ] Use event names (snake_case), not sentences
-- [ ] Pass context as kwargs, not in the message string
-- [ ] Custom API errors extend `APIException` with appropriate `status_code`
-- [ ] Celery tasks use `autoretry_for` for transient errors
-- [ ] `capture_exception()` is called for unexpected errors only
-- [ ] Non-DRF views use `generate_exception_response()` for consistent error format
+### 3.3 Error classification for observability
+
+Classify errors into categories to power dashboards and alerting:
+
+```python
+class ErrorCategory(StrEnum):
+    TRANSIENT = "transient"       # retry with backoff
+    RATE_LIMITED = "rate_limited"  # retry with longer backoff
+    USER_ERROR = "user_error"     # return to user, don't retry
+    ERROR = "error"               # alert + investigate
+    CANCELLED = "cancelled"       # no action needed
+```
+
+Walk the `__cause__` chain to classify wrapped exceptions:
+
+```python
+def is_non_retryable(error: Exception) -> bool:
+    current: BaseException | None = error
+    while current is not None:
+        if classify(current) == ErrorCategory.USER_ERROR:
+            return True
+        current = current.__cause__
+    return False
+```
+
+### 3.4 External API / LLM retry strategies
+
+For calls to external APIs, use a `retry_strategy` property on exceptions to tell the caller how to retry:
+
+```python
+class ToolError(Exception):
+    @property
+    def retry_strategy(self) -> str:
+        return "never"
+
+class ToolTransientError(ToolError):
+    """Network blip, rate limit — retry same request."""
+    @property
+    def retry_strategy(self) -> str:
+        return "once"
+
+class ToolRetryableError(ToolError):
+    """Payload too large, bad params — retry with adjusted input."""
+    @property
+    def retry_strategy(self) -> str:
+        return "adjusted"
+
+class ToolFatalError(ToolError):
+    """Permissions, config — do not retry."""
+    @property
+    def retry_strategy(self) -> str:
+        return "never"
+```
+
+---
+
+## 4. Rules Summary
+
+1. **One logger per module:** `logger = structlog.get_logger(__name__)` at module top.
+2. **Event names, not sentences:** `"order_created"` not `"An order was created"`.
+3. **Context in kwargs:** `logger.info("evt", order_id=1)` not `logger.info(f"evt {order_id}")`.
+4. **`.exception()` in except blocks** — auto-captures traceback.
+5. **Never log sensitive data** — no passwords, tokens, PII.
+6. **API exceptions extend `APIException`** — they are user-facing and not reported to error tracking.
+7. **Only unexpected exceptions go to error tracking** — the `exception_reporting` callback gates this.
+8. **Consistent JSON error shape** — `{type, code, detail, attr}` everywhere, including non-DRF views.
+9. **Translate DB errors to validation errors** — `IntegrityError` → `ValidationError`, `DoesNotExist` → `ValidationError` or `NotFound`.
+10. **Separate transient from fatal errors** — use exception hierarchies so retry logic can `isinstance()` check.
+11. **Celery tasks declare `autoretry_for`** — with exponential backoff and a max retry cap.
+12. **Bind request/task context via middleware** — `structlog.contextvars.bind_contextvars()` enriches all downstream logs automatically.
